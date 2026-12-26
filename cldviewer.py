@@ -22,11 +22,13 @@ import base64
 import csv
 import glob
 import hashlib
+import html
 import io
 import json
 import os
 import re
 import sys
+import textwrap
 import threading
 import time
 import webbrowser
@@ -34,7 +36,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 LANG = "ja"  # CLI メッセージ・CSV 見出し・UI 初期言語（--lang / CLDVIEWER_LANG）
 
 MSG = {
@@ -113,10 +115,13 @@ def _(key):
     return MSG.get(LANG, MSG["ja"]).get(key, MSG["ja"].get(key, key))
 DEFAULT_DIR = os.path.expanduser("~/.claude/projects")
 CODEX_DIR = os.path.expanduser("~/.codex/sessions")   # 存在すれば既定で読み込む
+DESKTOP_DIRS = [os.path.expanduser("~/Library/Application Support/Claude"),   # macOS
+                os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~/AppData/Roaming"), "Claude"),   # Windows
+                os.path.expanduser("~/.config/Claude")]   # Linux
 CACHE_DIR = os.path.expanduser("~/.cache/cldviewer")
 CONFIG_FILE = os.path.expanduser("~/.config/cldviewer/roots.json")  # UI から追加したログの場所
 GROUPS_FILE = os.path.expanduser("~/.config/cldviewer/groups.json")  # プロジェクト統合の定義
-CACHE_VERSION = 11
+CACHE_VERSION = 12
 MAX_TEXT = 20000        # ツール入出力 1 件あたりの保持上限（文字）
 MAX_SUB_TEXT = 4000     # サブエージェントの各ステップの保持上限
 
@@ -163,6 +168,51 @@ def clean_prompt(text):
 def tag_content(text, tag):
     m = re.search(r"<%s>([\s\S]*?)</%s>" % (tag, tag), text)
     return m.group(1).strip() if m else ""
+
+
+# --- Claude アプリの「プロジェクト」のスレッド -------------------------------
+# この端末で動くスレッドのログは通常と同じ場所に残るが、依頼は <wake>、他の Claude からの連絡は
+# <relay> で包まれ、利用者への返信は hearthbot の post_message などのツール呼び出しになる。
+RE_THREAD_WRAP = re.compile(r'^\s*(?:@"[^"\n]*"\s+)*<(wake|relay|coordinator-relay)[\s>]')
+RE_WAKE_MSG = re.compile(r"<message\b([^>]*)>([\s\S]*?)</message>")
+RE_WAKE_ATTACH = re.compile(r"<attachment\b([^>]*?)/?>(?:\s*</attachment>)?")
+RE_RELAY_PART = re.compile(r"<(cited|note)\b([^>]*)>([\s\S]*?)</\1>")
+RE_ATTR = re.compile(r'([\w-]+)="([^"]*)"')
+THREAD_REPLY_TOOLS = ("post_message", "edit_message", "post_widget", "request_decision")
+
+
+def parse_attrs(s):
+    return {k: html.unescape(v) for k, v in RE_ATTR.findall(s)}
+
+
+def parse_wake(text):
+    """<wake> から、きっかけになったメッセージを [{human, sender, text}] で返す。"""
+    out = []
+    for attrs, body in RE_WAKE_MSG.findall(text):
+        a = parse_attrs(attrs)
+        if a.get("trigger") != "true":
+            continue                       # 文脈として添えられた過去のメッセージ
+        names = [parse_attrs(x).get("name") or "?" for x in RE_WAKE_ATTACH.findall(body)]
+        body = html.unescape(RE_WAKE_ATTACH.sub("", body)).strip()
+        if names:
+            body = (body + "\n\n" + "\n".join("📎 " + n for n in names)).strip()
+        if body:
+            out.append({"human": a.get("from") == "human" and a.get("trust") == "principal",
+                        "sender": a.get("author") or a.get("from") or "?", "text": body})
+    return out
+
+
+def parse_relay(text):
+    """<relay> から送り手と本文（引用と連絡文）を取り出す。定型の注意書きは省く。"""
+    m = re.search(r"<relay\b([^>]*)>", text)
+    sender = parse_attrs(m.group(1)).get("from") if m else None
+    parts = []
+    for tag, attrs, body in RE_RELAY_PART.findall(text):
+        body = html.unescape(textwrap.dedent(body.strip("\n"))).strip()
+        if tag == "cited":
+            body = "> [%s]\n" % (parse_attrs(attrs).get("author") or "?") + "\n".join("> " + x for x in body.split("\n"))
+        parts.append(body)
+    return sender or "coordinator", "\n\n".join(parts) or text.strip()
 
 
 def content_to_text(content, refs=None, prefix=""):
@@ -241,6 +291,8 @@ class SessionParser:
         self.turns = []
         self.cur = None
         self.tool_index = {}       # tool_use_id -> step
+        self.reply_index = {}      # tool_use_id -> (turn, response)  スレッドへの返信
+        self.custom_title = False
         self.sidechains = {}       # agentId -> {'steps': [...], 'turn': turnId}
         self.sess = {
             "id": self.sid,
@@ -259,6 +311,7 @@ class SessionParser:
             "compactions": 0,
             "lines": 0,
             "agent": "claude",
+            "thread": False,         # Claude アプリのプロジェクトのスレッドか
         }
 
     # --- ターン管理 -------------------------------------------------------
@@ -317,8 +370,16 @@ class SessionParser:
         if o.get("version"):
             s["version"] = o["version"]
 
+        if o.get("projectsSession") is True:
+            s["thread"] = True
+
         if t == "ai-title":
-            s["title"] = o.get("aiTitle") or s["title"]
+            if not self.custom_title:
+                s["title"] = o.get("aiTitle") or s["title"]
+        elif t == "custom-title":
+            if o.get("customTitle"):
+                s["title"] = o["customTitle"]
+                self.custom_title = True
         elif t == "cost-state":
             s["cost"] = {
                 "usd": o.get("totalCostUSD"),
@@ -376,6 +437,8 @@ class SessionParser:
             text, images = content_to_text(p)
             mode = a.get("commandMode")
             okind = (a.get("origin") or {}).get("kind")
+            if self.thread_message(ts, text, "queued", promptId=a.get("source_uuid")):
+                return
             if text.lstrip().startswith("<task-notification>") or mode == "task-notification":
                 self.add_step(ts, "notification", name="task",
                               status=tag_content(text, "status"),
@@ -436,6 +499,8 @@ class SessionParser:
                 self.new_turn(ts, "continuation", "", labelKey="continuation")
             self.add_step(ts, "compact", text=trim(text, MAX_TEXT))
             return
+        if self.thread_message(ts, text, "typed", images=images, imageRefs=refs, promptId=o.get("promptId")):
+            return
         if origin_kind == "peer":
             self.peer_message(ts, o.get("origin") or {}, clean_prompt(text), o.get("promptId"))
             return
@@ -482,6 +547,38 @@ class SessionParser:
         kind = "queued" if src == "queued" else "typed"
         self.new_turn(ts, kind, cleaned, images=images, imageRefs=refs, promptId=o.get("promptId"))
 
+    def thread_message(self, ts, text, kind, **extra):
+        """プロジェクトのスレッドに届いた <wake> / <relay> を処理する。該当しなければ False。"""
+        m = RE_THREAD_WRAP.match(text)
+        if not m:
+            return False
+        self.sess["thread"] = True
+        if m.group(1) != "wake":
+            sender, body = parse_relay(text)
+            self.new_turn(ts, "peer", body, sender=sender, promptId=extra.get("promptId"))
+            return True
+        msgs = parse_wake(text)
+        if not msgs:                       # リアクションや予定実行など、本文のない知らせ
+            self.add_step(ts, "notification", name="wake", text=trim(clean_prompt(text), 4000))
+        for x in msgs:
+            if x["human"]:
+                self.new_turn(ts, kind, x["text"], **extra)
+            else:
+                self.new_turn(ts, "peer", x["text"], sender=x["sender"], promptId=extra.get("promptId"))
+        return True
+
+    def thread_reply(self, t, ts, b):
+        """スレッドへの返信ツールの本文を、利用者に見えた応答として記録する。"""
+        name = b.get("name") or ""
+        inp = b.get("input")
+        if not name.startswith("mcp__hearthbot__") or name.rsplit("__", 1)[1] not in THREAD_REPLY_TOOLS or not isinstance(inp, dict):
+            return
+        txt = inp.get("text") or inp.get("question")
+        if isinstance(txt, str) and txt.strip():
+            r = {"ts": ts, "text": txt}
+            t["responses"].append(r)
+            self.reply_index[b.get("id")] = (t, r)
+
     def peer_message(self, ts, origin, text, prompt_id):
         """他エージェントからのメッセージ。自セッションのサブエージェントの最終報告（hand-back）は通知扱い。"""
         body = origin.get("body") or text
@@ -501,6 +598,9 @@ class SessionParser:
                 r["off"] = self.cur_off
         else:
             text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+        if b.get("is_error") and tid in self.reply_index:   # 送れなかった返信は応答に含めない
+            t, r = self.reply_index.pop(tid)
+            t["responses"] = [x for x in t["responses"] if x is not r]
         step = self.tool_index.get(tid)
         if step is None:
             step = self.add_step(ts, "tool", id=tid, name="?", input={}, result=trim(text), isError=bool(b.get("is_error")), resultTs=ts)
@@ -545,6 +645,7 @@ class SessionParser:
                                      input=trim_obj(b.get("input")), result=None, isError=False)
                 self.tool_index[b.get("id")] = step
                 t["toolCount"] += 1
+                self.thread_reply(t, ts, b)
 
     def feed_sidechain(self, o, ts, role):
         aid = o.get("agentId") or "legacy"
@@ -1253,6 +1354,22 @@ def new_group_id(members):
     return "group-" + hashlib.sha1(("|".join(sorted(members)) + str(time.time())).encode("utf-8")).hexdigest()[:10]
 
 
+def desktop_titles():
+    """デスクトップアプリの一覧情報から {CLI のセッション ID: タイトル} を返す（読み取りのみ）。
+    プロジェクトのスレッドはログ側にタイトルが残らないことがあるため補完に使う。"""
+    out = {}
+    for d in DESKTOP_DIRS:
+        for f in glob.glob(os.path.join(glob.escape(d), "claude-code-sessions", "*", "*", "local_*.json")):
+            try:
+                with open(f, "r", encoding="utf-8") as fh:
+                    o = json.load(fh)
+                if o.get("cliSessionId") and o.get("title"):
+                    out[o["cliSessionId"]] = o["title"]
+            except Exception:
+                continue
+    return out
+
+
 def load_project(roots, pid, use_cache=True, progress=None, groups=None):
     if isinstance(roots, str):
         roots = [roots]
@@ -1261,6 +1378,7 @@ def load_project(roots, pid, use_cache=True, progress=None, groups=None):
         raise FileNotFoundError(pid)
     group = find_group(groups, pid)
     sessions, turns = [], []
+    titles = desktop_titles()
     for i, f in enumerate(files):
         if progress:
             progress(i, len(files), f)
@@ -1268,6 +1386,8 @@ def load_project(roots, pid, use_cache=True, progress=None, groups=None):
         turns.extend(s["turns"])
         meta = {k: v for k, v in s.items() if k not in ("turns", "sidechains")}
         meta["sidechains"] = s.get("sidechains") or {}
+        if titles.get(s["id"]) and (s.get("thread") or not s.get("title")):
+            meta["title"] = titles[s["id"]]
         meta["root"] = next((r for r in roots if f.startswith(r.rstrip("/") + os.sep)), os.path.dirname(os.path.dirname(f)))
         if is_codex_file(f):
             meta["projectDir"] = sanitize_path(s["cwd"]) if s.get("cwd") else os.path.basename(os.path.dirname(f))
@@ -2142,7 +2262,7 @@ ja: {
   groupBadge:'統合 {n}', pmeta:'{n} セッション · {size} · 最終 {date}', places:' · {n} か所',
   parsing:'ログを解析中… 初回は大きなログで時間がかかります', groupProject:'統合プロジェクト', memberSessions:' （{n} セッション）',
   rename:'名前を変更', renamePrompt:'統合プロジェクトの名前', unmerge:'統合を解除', unmergeConfirm:'統合を解除して元のプロジェクトに戻しますか？（ログは変更されません）',
-  allSessions:'すべてのセッション', chipTitle:'{id}\n{from} 〜 {to}\n依頼 {n} 件{cost}{compact}{cont}\n{file}', compactions:' · 圧縮 {n} 回', continuedIn:'\n→ 続き: ',
+  thread:'スレッド', threadTitle:'Claude アプリのプロジェクトのスレッド', allSessions:'すべてのセッション', chipTitle:'{id}\n{from} 〜 {to}\n依頼 {n} 件{cost}{compact}{cont}\n{file}', compactions:' · 圧縮 {n} 回', continuedIn:'\n→ 続き: ',
   stats:'{sessions} セッション · 依頼 {prompts} 件 · ツール呼び出し {tools} 回 · {from} 〜 {to}', statsCost:' · 累計コスト ${cost}', statsRoots:' · ログの場所 ',
   matched:'{n} 件一致', count:'{n} 件', noTurns:'該当するターンがありません', session:'セッション ', unfold:'展開', fold:'畳む',
   images:'画像 {n}', interrupted:'中断', durationTitle:'所要時間', toolsTitle:'ツール呼び出し回数', modelTitle:'モデル', pinTitle:'ピン留め（ピックアップ）', copyPrompt:'⧉ 依頼',
@@ -2181,7 +2301,7 @@ en: {
   groupBadge:'merged {n}', pmeta:'{n} sessions · {size} · last {date}', places:' · {n} locations',
   parsing:'Parsing logs… large logs take a while the first time', groupProject:'Merged project', memberSessions:' ({n} sessions)',
   rename:'Rename', renamePrompt:'Name of the merged project', unmerge:'Unmerge', unmergeConfirm:'Unmerge and restore the original projects? (Logs are not modified.)',
-  allSessions:'All sessions', chipTitle:'{id}\n{from} – {to}\n{n} prompts{cost}{compact}{cont}\n{file}', compactions:' · compacted {n}×', continuedIn:'\n→ continued in: ',
+  thread:'Thread', threadTitle:'Thread in a Claude app project', allSessions:'All sessions', chipTitle:'{id}\n{from} – {to}\n{n} prompts{cost}{compact}{cont}\n{file}', compactions:' · compacted {n}×', continuedIn:'\n→ continued in: ',
   stats:'{sessions} sessions · {prompts} prompts · {tools} tool calls · {from} – {to}', statsCost:' · total cost ${cost}', statsRoots:' · locations ',
   matched:'{n} matched', count:'{n}', noTurns:'No matching turns', session:'Session ', unfold:'Expand', fold:'Fold',
   images:'{n} image(s)', interrupted:'Interrupted', durationTitle:'Duration', toolsTitle:'Tool calls', modelTitle:'Model', pinTitle:'Pin (pick up)', copyPrompt:'⧉ Prompt',
@@ -2510,6 +2630,7 @@ function renderProject(){
     const c = el('button', {class:'chip' + (state.sessionFilter === s.id ? ' on' : ''), title, onclick: () => { state.sessionFilter = state.sessionFilter === s.id ? null : s.id; renderProject(); }},
       el('span', {class:'dot', style:'background:' + sessionColor(s.id)}), `S${i+1} `, el('span', {class:'muted'}, (s.title || s.id.slice(0,8)).slice(0, 28)), el('span', {class:'muted'}, ` ${fmtDT(s.firstTs).slice(0,10)} · ${turns}`),
       (s.agent === 'codex' || mixed) ? el('span', {class:'badge agent-' + (s.agent || 'claude')}, s.agent === 'codex' ? 'Codex' : 'Claude') : null,
+      s.thread ? el('span', {class:'badge', title: tr('threadTitle')}, tr('thread')) : null,
       mi >= 0 ? el('span', {class:'badge', title: p.members[mi].path}, '📂' + (mi + 1)) : null,
       multi ? el('span', {class:'badge', title: s.root}, '📁' + (p.roots.indexOf(s.root) + 1)) : null);
     chips.append(c);
